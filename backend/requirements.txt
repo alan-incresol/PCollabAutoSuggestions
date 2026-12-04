@@ -4,3 +4,4 @@ pymongo==4.10.1
 python-dotenv==1.0.1
 pydantic-settings==2.6.1
 typesafe-sdk==0.7.5
+google-genai==2.33.0

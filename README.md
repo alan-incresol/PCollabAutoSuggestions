@@ -1,128 +1,221 @@
 # PCollab Search Suggestions
 
-A vendor search application with autocomplete powered by MongoDB Atlas Search. The backend is a FastAPI service that runs aggregation queries against a MongoDB Atlas collection, and the frontend is a Next.js app that provides a real-time search UI.
+Search and autosuggest for PCollab data on MongoDB Atlas Search. The repo holds three FastAPI services and two Next.js frontends:
 
-**API documentation** for the DataLine-hosted autosuggest used in PCollab Advanced Filters: see the DataLine repo at `backend/docs/AUTOSUGGEST_API.md` (short pointer: [docs/AUTOSUGGEST_API.md](docs/AUTOSUGGEST_API.md)).
+| App | Folder | Port | What it does |
+| --- | --- | --- | --- |
+| Autosuggest backend | `backend/` (`main.py`) | 5000 | Atlas Search autocomplete (`/suggest`) and full results (`/search`), with optional Jev spelling correction |
+| Duplicate check | `backend/` (`material_duplicate.py`) | 4001 | Checks whether a new material description already exists (Atlas Vector Search + Gemini) |
+| Autosuggest frontend | `frontend/` | 4000 | Search UI for the autosuggest backend |
+| Hybrid backend | `hybrid-backend/` | 5000 | Lexical + vector retrieval for vendor and material names, judged by Jev (`/match`) |
+| Hybrid frontend | `hybrid-frontend/` | 4000 | UI for the hybrid backend |
+
+The hybrid apps use the same ports as the autosuggest apps, so run one pair at a time.
+
+More docs:
+- [process_readme.md](process_readme.md): how the autosuggest app works, step by step
+- [docs/AUTOSUGGEST_API.md](docs/AUTOSUGGEST_API.md): API doc for the DataLine-hosted autosuggest used in PCollab Advanced Filters
+- [hybrid-backend/docs/HYBRID_RETRIEVAL.md](hybrid-backend/docs/HYBRID_RETRIEVAL.md): hybrid retrieval design
 
 ## Prerequisites
 
 - Python 3.10+
 - Node.js 18+
-- A MongoDB Atlas cluster with an Atlas Search index configured for autocomplete
+- A MongoDB Atlas cluster with the Atlas Search indexes described below
 
 ## Project Structure
 
 ```
 ├── backend/
-│   ├── main.py              # FastAPI app (/health, /search)
-│   ├── config.py            # Settings loaded from .env
-│   ├── db.py                # MongoDB client setup
-│   ├── requirements.txt     # Python dependencies
-│   └── .env.example         # Environment variable template
-└── frontend/
-    ├── src/
-    │   ├── app/page.tsx     # Search UI (client component)
-    │   └── lib/api.ts       # API client
-    ├── package.json
-    └── .env.local.example   # Environment variable template
+│   ├── main.py                    # Autosuggest API (/health, /config, /suggest, /search)
+│   ├── config.py                  # Settings loaded from backend/.env
+│   ├── db.py                      # MongoDB client setup
+│   ├── search_registry.py         # Known collections, their index and searchable fields
+│   ├── correction.py              # Jev (TypeSafe AI) spelling correction
+│   ├── material_duplicate.py      # Material duplicate check service (Atlas Vector Search + Gemini)
+│   ├── tests/                     # Unit tests
+│   ├── requirements.txt           # Python dependencies
+│   └── .env.example               # Environment variable template
+├── frontend/                      # Next.js autosuggest UI
+│   ├── src/app/page.tsx           # Search UI (client component)
+│   ├── src/lib/api.ts             # API client
+│   └── .env.local.example         # Environment variable template
+├── hybrid-backend/                # Hybrid retrieval API (/health, /config, /match)
+├── hybrid-frontend/               # Next.js hybrid UI
+└── docs/
 ```
 
 ## Getting Started
 
-### 1. Backend
+### 1. Python environment
 
-```bash
-cd backend
-```
-
-**Create a virtual environment and install dependencies:**
+One virtual environment at the repo root serves both backends (`backend/requirements.txt` includes everything `hybrid-backend` needs):
 
 ```bash
 python -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+.venv\Scripts\Activate.ps1          # Windows PowerShell
+# source .venv/bin/activate         # macOS / Linux
+pip install -r backend/requirements.txt
 ```
 
-**Set up environment variables:**
+### 2. Autosuggest backend
 
 ```bash
+cd backend
 cp .env.example .env
 ```
 
-Edit `backend/.env` and fill in your values:
+Edit `backend/.env`. Changes are picked up without a restart.
 
-| Variable              | Required | Default                  | Description                            |
-| --------------------- | -------- | ------------------------ | -------------------------------------- |
-| `MONGODB_URI`         | Yes      | —                        | MongoDB Atlas connection string        |
-| `MONGODB_DB`          | No       | `pcollab-quality`        | Database name                          |
-| `COLLECTION_NAME`     | No       | `omOrgVendorDetails`     | Collection to search                   |
-| `SEARCH_INDEX_NAME`   | No       | `vendorDetails-lucene`   | Atlas Search index name                |
-| `CORS_ORIGINS`        | No       | `http://localhost:4000`  | Comma-separated allowed origins        |
-| `SEARCH_RESULT_LIMIT` | No       | `50`                     | Max results returned per search        |
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `MONGODB_URI` | Yes | — | MongoDB Atlas connection string |
+| `MONGODB_DB` | No | `vendor_portal_qas` | Database name |
+| `COLLECTION_NAME` | No | `PurRequisitions` | Collection to search (must be in `search_registry.py`) |
+| `SEARCH_INDEX_NAME` | No | `pr` | Atlas Search index name |
+| `CORS_ORIGINS` | No | `http://localhost:4000` | Comma-separated allowed origins |
+| `SEARCH_RESULT_LIMIT` | No | `50` | Max results per search |
+| `TYPESAFE_API_KEY` | No | empty | Jev spelling correction for vendor names; empty turns it off |
+| `TYPESAFE_MODEL` | No | `jev-latest` | Jev model |
+| `CORRECTION_TIMEOUT_SECONDS` | No | `5` | Jev call timeout |
+| `CORRECTION_MIN_CONFIDENCE` | No | `0.6` | Minimum confidence to use a correction |
 
-**Start the server:**
+Start it:
 
 ```bash
-uvicorn main:app --reload --port 5000
+uvicorn main:app --port 5000 --reload
 ```
 
-The API will be available at `http://127.0.0.1:5000`. You can verify it's running by visiting `http://127.0.0.1:5000/health`.
+Check `http://127.0.0.1:5000/health`.
 
-### 2. Frontend
+Run the tests from `backend/`:
+
+```bash
+python -m unittest discover tests
+```
+
+### 3. Material duplicate check (optional)
+
+`backend/material_duplicate.py` is a separate service that checks whether a new material description already exists in the material master. Atlas Vector Search finds the 50 most similar descriptions for the org, and Gemini decides which of them are duplicates or possible duplicates.
+
+It reads these extra variables from `backend/.env`. All are required for this service, and none are used by `main.py`:
+
+| Variable | Description |
+| --- | --- |
+| `MONGO_URI1` | MongoDB Atlas connection string for the material master cluster |
+| `MONGO_DB1` | Database name |
+| `COLLECTION` | Collection holding the materials |
+| `FIELD` | Description field (the path of the Atlas autoEmbed vector index) |
+| `MATERIAL_FIELD` | Material code field returned with each result |
+| `VECTOR_SEARCH_INDEX` | Atlas Vector Search index name on `FIELD` |
+| `API_KEY` | Gemini API key |
+| `LLM_MODEL` | Gemini model name |
+
+The collection needs an Atlas Vector Search index on `FIELD` with automatic embedding (the query is sent as text), plus `orgId` and `markAsDelete` as filter fields.
+
+Start it from `backend/`:
+
+```bash
+uvicorn material_duplicate:app --port 4001 --reload
+```
+
+Open `http://127.0.0.1:4001` for the built-in "Material Duplicate Check" page.
+
+### 4. Autosuggest frontend
 
 ```bash
 cd frontend
-```
-
-**Install dependencies:**
-
-```bash
 npm install
-```
-
-**Set up environment variables:**
-
-```bash
 cp .env.local.example .env.local
+npm run dev
 ```
 
-Edit `frontend/.env.local` if your backend is running on a different address (default is `http://127.0.0.1:5000`):
+Open `http://localhost:4000`. The browser calls the Next app, which proxies API calls to the backend.
 
-| Variable              | Default                  | Description      |
-| --------------------- | ------------------------ | ---------------- |
-| `NEXT_PUBLIC_API_URL`  | `http://127.0.0.1:5000` | Backend API URL  |
+| Variable | Default | Description |
+| --- | --- | --- |
+| `API_PROXY_TARGET` | `http://127.0.0.1:5000` | Backend the Next app proxies to |
+| `NEXT_PUBLIC_API_URL` | not set | Set only if the browser should call the API directly |
 
-**Start the dev server:**
+### 5. Hybrid apps (optional)
 
 ```bash
-npm run dev -- -p 4000
+cd hybrid-backend
+cp .env.example .env              # MONGODB_URI, TYPESAFE_API_KEY, collections and indexes
+uvicorn main:app --port 5000 --reload
+
+cd hybrid-frontend
+npm install
+npm run dev
 ```
 
-Open `http://localhost:4000` in your browser.
+See [hybrid-backend/docs/HYBRID_RETRIEVAL.md](hybrid-backend/docs/HYBRID_RETRIEVAL.md) for the indexes and settings.
 
-## MongoDB Atlas Search Index
+## MongoDB Atlas Search Indexes
 
-The backend expects an Atlas Search index (default name `vendorDetails-lucene`) on the target collection with **autocomplete** mappings on the fields used for search. Without this index, search queries will fail.
+The autosuggest backend needs an Atlas Search index (default `pr`) on the target collection with **autocomplete** mappings on the searchable fields listed in `search_registry.py`. Without it, searches fail.
 
-Refer to the [Atlas Search documentation](https://www.mongodb.com/docs/atlas/atlas-search/) for setup instructions.
+See the [Atlas Search documentation](https://www.mongodb.com/docs/atlas/atlas-search/).
 
 ## API Reference
 
-### `GET /health`
+### Autosuggest backend (port 5000)
 
-Returns `{"status": "ok"}` when the server is running.
+**`GET /health`** returns `{"status": "ok"}`.
 
-### `POST /search`
+**`GET /config`** returns the active collection, index, whether `orgOpuId` is required, and the searchable fields (`id`, `label`, `path`).
 
-Search for vendors using autocomplete.
-
-**Request body:**
+**`POST /suggest`** returns distinct values that contain the typed text.
 
 ```json
 {
   "query": "acme",
-  "fields": ["vendorName", "vendorCode"]
+  "fields": ["vendorName"],
+  "orgId": "ORG_ID",
+  "orgOpuId": "",
+  "collectionName": null,
+  "searchIndexName": null
 }
 ```
 
-**Response:** An array of matching vendor documents (up to the configured limit).
+- `fields`: field ids from `/config`; empty searches all.
+- `orgOpuId`: required for collections where `/config` says `requiresOrgOpuId`.
+- `collectionName`, `searchIndexName`: optional overrides of the `.env` defaults.
+
+Response: `{"suggestions": ["Acme Corp", "Acme Industries"]}`
+
+**`POST /search`** takes the same body and returns the full documents: `{"count": 2, "documents": [...]}`.
+
+Unknown fields give `400`. Atlas errors give `502`.
+
+### Duplicate check (port 4001)
+
+**`POST /materials/search`** checks a new material description against the org's existing materials.
+
+```json
+{
+  "org_id": "ORG_ID",
+  "search_text": "LG Split AC 1.5 Ton"
+}
+```
+
+`search_text` needs at least 2 characters.
+
+Response:
+
+```json
+{
+  "isDuplicate": true,
+  "results": [
+    { "material": "100234", "discription": "LG SPLIT AC 1.5TON" }
+  ]
+}
+```
+
+When `isDuplicate` is `true`, `results` holds only the duplicates. When it is `false`, `results` holds possible duplicates (the same item with one or two specifications that differ or can't be confirmed), most similar first, or `[]` if there are none. The description key is spelled `discription`.
+
+**`GET /`** serves the duplicate check page.
+
+### Hybrid backend (port 5000)
+
+`GET /health`, `GET /config` and `POST /match`. See [hybrid-backend/docs/HYBRID_RETRIEVAL.md](hybrid-backend/docs/HYBRID_RETRIEVAL.md).
