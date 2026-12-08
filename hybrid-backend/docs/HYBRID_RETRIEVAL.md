@@ -7,7 +7,7 @@ The decision layer is out of scope here. It only receives the top fused candidat
 ## End-to-end flow
 
 ```text
-User query + entityType (vendor | material) + orgId [+ orgOpuId]
+User query + entityType (vendor | material) + orgId
         │
         ├─► lexical_query(query)     ── used by Lucene on name/description fields
         └─► normalize_query(query)   ── used as Voyage embedding query text
@@ -37,7 +37,7 @@ Default limits (from `.env`):
 | `HYBRID_RESULT_LIMIT` | 15 | Max fused candidates returned to the UI |
 | `JEV_CANDIDATE_LIMIT` | 10 | How many of those fused rows are sent to Jev |
 
-Both legs always filter `markAsDelete = false` and `orgId`. Materials also filter `orgOpuId`. Vendors do not filter on `orgOpuId`.
+Both legs filter `markAsDelete = false` and `orgId`. Neither vendor nor material search filters on `orgOpuId`.
 
 ---
 
@@ -86,7 +86,6 @@ Stage shape:
       "filter": [
         { "equals": { "path": "markAsDelete", "value": false } },
         { "text": { "query": "<orgId>", "path": "orgId" } }
-        // + orgOpuId text filter for materials
       ],
       "should": [ /* autocomplete clauses */ ],
       "minimumShouldMatch": 1

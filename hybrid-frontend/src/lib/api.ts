@@ -71,7 +71,6 @@ export async function matchEntity(
   query: string,
   entityType: EntityType,
   orgId: string,
-  orgOpuId: string,
   signal?: AbortSignal,
 ): Promise<MatchResponse> {
   const res = await fetch(`${base}/match`, {
@@ -81,7 +80,6 @@ export async function matchEntity(
       query,
       entityType,
       orgId,
-      orgOpuId,
     }),
     signal,
   });

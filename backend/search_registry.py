@@ -105,7 +105,9 @@ COLLECTION_REGISTRY: dict[str, CollectionConfig] = {
     "OmOrgPurOrders": CollectionConfig("po", FIELD_PATHS_PO),
     "PurchaseOrders": CollectionConfig("po", FIELD_PATHS_PO),
     "RfqData": CollectionConfig("rfq_data", FIELD_PATHS_RFQ),
-    "MaterialMaster": CollectionConfig("material-master", FIELD_PATHS_MATERIAL_MASTER),
+    "MaterialMaster": CollectionConfig(
+        "material-master", FIELD_PATHS_MATERIAL_MASTER, requires_org_opu_id=False
+    ),
     "OmOrgVendorDetails": CollectionConfig(
         "vendor-master",
         FIELD_PATHS_VENDOR_MASTER,

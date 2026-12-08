@@ -30,7 +30,6 @@ function scrub(text: string): string {
 export default function Home() {
   const [entityType, setEntityType] = useState<EntityType>("vendor");
   const [orgId, setOrgId] = useState("");
-  const [orgOpuId, setOrgOpuId] = useState("");
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -38,7 +37,7 @@ export default function Home() {
   const [view, setView] = useState<ResultView>("final");
 
   const material = entityType === "material";
-  const filtersReady = orgId.trim() !== "" && (!material || orgOpuId.trim() !== "");
+  const filtersReady = orgId.trim() !== "";
 
   async function onSubmit(event: FormEvent) {
     event.preventDefault();
@@ -46,7 +45,7 @@ export default function Home() {
     setLoading(true);
     setError(null);
     try {
-      const data = await matchEntity(query.trim(), entityType, orgId.trim(), orgOpuId.trim());
+      const data = await matchEntity(query.trim(), entityType, orgId.trim());
       setResult({
         ...data,
         luceneCandidates: data.luceneCandidates ?? [],
@@ -112,22 +111,13 @@ export default function Home() {
 
         <fieldset className="mt-5">
           <legend className="text-sm font-medium text-[var(--muted)]">2. Organisation</legend>
-          <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="mt-3">
             <label className="block text-xs text-[var(--muted)]">
               Org ID
               <input
                 value={orgId}
                 onChange={(event) => setOrgId(event.target.value)}
                 placeholder="orgId"
-                className="mt-1 w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-3 py-2 text-sm text-[var(--foreground)] outline-none focus:ring-2 focus:ring-[var(--accent)]"
-              />
-            </label>
-            <label className="block text-xs text-[var(--muted)]">
-              Org OPU ID {material ? "" : "(not used for vendors)"}
-              <input
-                value={orgOpuId}
-                onChange={(event) => setOrgOpuId(event.target.value)}
-                placeholder={material ? "Required for materials" : "Optional, ignored for vendors"}
                 className="mt-1 w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-3 py-2 text-sm text-[var(--foreground)] outline-none focus:ring-2 focus:ring-[var(--accent)]"
               />
             </label>
@@ -146,9 +136,7 @@ export default function Home() {
                   ? material
                     ? "e.g. maficon wire 100mm"
                     : "e.g. western engineering pvt ltd"
-                  : material
-                    ? "Enter orgId and orgOpuId first"
-                    : "Enter orgId first"
+                  : "Enter orgId first"
               }
               className="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-3 py-2 text-[var(--foreground)] outline-none focus:ring-2 focus:ring-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50"
             />

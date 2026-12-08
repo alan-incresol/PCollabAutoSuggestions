@@ -5,7 +5,7 @@ Search and autosuggest for PCollab data on MongoDB Atlas Search. The repo holds 
 | App | Folder | Port | What it does |
 | --- | --- | --- | --- |
 | Autosuggest backend | `backend/` (`main.py`) | 5000 | Atlas Search autocomplete (`/suggest`) and full results (`/search`), with optional Jev spelling correction |
-| Duplicate check | `backend/` (`material_duplicate.py`) | 4001 | Checks whether a new material description already exists (Atlas Vector Search + Gemini) |
+| Duplicate check | `backend/` (`material_duplicate.py`) | 4001 | Checks whether a new material description already exists (hybrid lexical + vector retrieval, then Gemini) |
 | Autosuggest frontend | `frontend/` | 4000 | Search UI for the autosuggest backend |
 | Hybrid backend | `hybrid-backend/` | 5000 | Lexical + vector retrieval for vendor and material names, judged by Jev (`/match`) |
 | Hybrid frontend | `hybrid-frontend/` | 4000 | UI for the hybrid backend |
@@ -32,7 +32,7 @@ More docs:
 │   ├── db.py                      # MongoDB client setup
 │   ├── search_registry.py         # Known collections, their index and searchable fields
 │   ├── correction.py              # Jev (TypeSafe AI) spelling correction
-│   ├── material_duplicate.py      # Material duplicate check service (Atlas Vector Search + Gemini)
+│   ├── material_duplicate.py      # Material duplicate check (hybrid retrieval + Gemini)
 │   ├── tests/                     # Unit tests
 │   ├── requirements.txt           # Python dependencies
 │   └── .env.example               # Environment variable template
@@ -96,7 +96,7 @@ python -m unittest discover tests
 
 ### 3. Material duplicate check (optional)
 
-`backend/material_duplicate.py` is a separate service that checks whether a new material description already exists in the material master. Atlas Vector Search finds the 50 most similar descriptions for the org, and Gemini decides which of them are duplicates or possible duplicates.
+`backend/material_duplicate.py` is a separate service that checks whether a new material description already exists in the material master. It uses the same hybrid retrieval as `hybrid-backend` for materials: Atlas Search on the description and material code, Atlas Vector Search on the description, then reciprocal rank fusion. Gemini decides which of the fused shortlist are duplicates or possible duplicates.
 
 It reads these extra variables from `backend/.env`. All are required for this service, and none are used by `main.py`:
 
@@ -105,13 +105,18 @@ It reads these extra variables from `backend/.env`. All are required for this se
 | `MONGO_URI1` | MongoDB Atlas connection string for the material master cluster |
 | `MONGO_DB1` | Database name |
 | `COLLECTION` | Collection holding the materials |
-| `FIELD` | Description field (the path of the Atlas autoEmbed vector index) |
-| `MATERIAL_FIELD` | Material code field returned with each result |
+| `FIELD` | Description field (fuzzy lexical path and the Atlas autoEmbed vector path) |
+| `MATERIAL_FIELD` | Material code field (exact lexical path, and returned with each result) |
+| `LUCENE_SEARCH_INDEX` | Atlas Search index for the lexical leg. Default `material-master` |
 | `VECTOR_SEARCH_INDEX` | Atlas Vector Search index name on `FIELD` |
+| `LEXICAL_LIMIT` | Max Lucene hits. Default `20` |
+| `VECTOR_LIMIT` | Max vector hits. Default `20` |
+| `VECTOR_NUM_CANDIDATES` | Atlas `numCandidates` for the vector leg. Default `200` |
+| `HYBRID_RESULT_LIMIT` | Fused shortlist sent to Gemini. Default `15` |
 | `API_KEY` | Gemini API key |
 | `LLM_MODEL` | Gemini model name |
 
-The collection needs an Atlas Vector Search index on `FIELD` with automatic embedding (the query is sent as text), plus `orgId` and `markAsDelete` as filter fields.
+The collection needs the same two indexes hybrid material search uses: an Atlas Search index (`LUCENE_SEARCH_INDEX`) and an Atlas Vector Search index on `FIELD` with automatic embedding. Both filter on `orgId` and `markAsDelete`. The lexical leg follows the live mapping: it autocompletes `FIELD`, and `MATERIAL_FIELD` only when that path is mapped as autocomplete. An `orgId` stored as a token is filtered with `equals`; a keyword string `orgId` is filtered with `text`, which is what `hybrid-backend` uses.
 
 Start it from `backend/`:
 

@@ -2,8 +2,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from config import Settings
-
 
 @dataclass(frozen=True)
 class EntitySpec:
@@ -20,7 +18,7 @@ class EntitySpec:
     projection: dict[str, int]
 
 
-def entity_spec(entity_type: str, settings: Settings) -> EntitySpec:
+def entity_spec(entity_type: str, settings) -> EntitySpec:
     if entity_type == "vendor":
         return EntitySpec(
             id="vendor",
@@ -57,7 +55,7 @@ def entity_spec(entity_type: str, settings: Settings) -> EntitySpec:
             collection=settings.material_collection,
             lucene_index=settings.material_lucene_index,
             vector_index=settings.material_vector_index,
-            requires_org_opu_id=True,
+            requires_org_opu_id=False,
             vector_paths=("materialData.materialDetails.discription",),
             lexical_paths=(
                 ("materialData.materialDetails.discription", True),
@@ -71,7 +69,6 @@ def entity_spec(entity_type: str, settings: Settings) -> EntitySpec:
             projection={
                 "material": 1,
                 "orgId": 1,
-                "orgOpuId": 1,
                 "materialData.materialDetails.discription": 1,
                 "materialData.materialDetails.hsn": 1,
             },

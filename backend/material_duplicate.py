@@ -1,8 +1,10 @@
 import os
+import sys
+import time
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import APIRouter, FastAPI
+from fastapi import APIRouter, FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 from google import genai
 from google.genai import types
@@ -12,11 +14,27 @@ from pymongo import MongoClient
 # override=True: reloaded workers inherit the old environment, so .env must win to pick up changes
 load_dotenv(Path(__file__).with_name(".env"), override=True)
 
+# Same lexical + vector + RRF retrieval as hybrid-backend. This process is the duplicate
+# service only, so putting that folder first on the path does not clash with backend/config.py.
+_HYBRID_ROOT = Path(__file__).resolve().parents[1] / "hybrid-backend"
+if str(_HYBRID_ROOT) not in sys.path:
+    sys.path.insert(0, str(_HYBRID_ROOT))
+
+from entities import EntitySpec
+from normalize import normalize_query
+from retrieve import collect_strings, retrieve
+
 client = MongoClient(os.environ["MONGO_URI1"], serverSelectionTimeoutMS=10000)
 collection = client[os.environ["MONGO_DB1"]][os.environ["COLLECTION"]]
 FIELD = os.environ["FIELD"]
 MATERIAL_FIELD = os.environ["MATERIAL_FIELD"]
 VECTOR_SEARCH_INDEX = os.environ["VECTOR_SEARCH_INDEX"]
+LUCENE_SEARCH_INDEX = os.environ.get("LUCENE_SEARCH_INDEX", "material-master")
+LEXICAL_LIMIT = int(os.environ.get("LEXICAL_LIMIT", "20"))
+VECTOR_LIMIT = int(os.environ.get("VECTOR_LIMIT", "20"))
+VECTOR_NUM_CANDIDATES = int(os.environ.get("VECTOR_NUM_CANDIDATES", "200"))
+HYBRID_RESULT_LIMIT = int(os.environ.get("HYBRID_RESULT_LIMIT", "15"))
+_LEXICAL_PLAN: tuple[float, tuple[str, tuple[tuple[str, bool], ...]]] | None = None
 gemini = genai.Client(api_key=os.environ["API_KEY"])
 LLM_MODEL = os.environ["LLM_MODEL"]
 
@@ -96,24 +114,137 @@ class SearchRequest(BaseModel):
     search_text: str = Field(min_length=2)
 
 
+def _field_text(doc: dict, path: str) -> str:
+    values = collect_strings(doc, path.split("."))
+    unique: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        key = value.lower()
+        if key not in seen:
+            seen.add(key)
+            unique.append(value)
+    return " · ".join(unique)
+
+
+def _nested_field(fields: dict, path: str):
+    node = fields
+    parts = path.split(".")
+    for index, part in enumerate(parts):
+        if not isinstance(node, dict):
+            return None
+        node = node.get(part)
+        if node is None:
+            return None
+        if index < len(parts) - 1 and isinstance(node, dict) and node.get("type") == "document":
+            node = node.get("fields") or {}
+    return node
+
+
+def _field_types(field_def) -> set[str]:
+    if isinstance(field_def, list):
+        return {item.get("type") for item in field_def if isinstance(item, dict)}
+    if isinstance(field_def, dict) and field_def.get("type"):
+        return {field_def["type"]}
+    return set()
+
+
+def _lexical_plan() -> tuple[str, tuple[tuple[str, bool], ...]]:
+    """Match hybrid material search to this collection's Atlas Search mapping.
+
+    The duplicate cluster stores orgId as a token (queried with equals) and
+    autocompletes only the description. The demo index uses a keyword string
+    orgId and also autocompletes the material code. Query only mapped paths so
+    one missing field does not drop the whole lexical leg.
+    """
+    global _LEXICAL_PLAN
+    now = time.monotonic()
+    if _LEXICAL_PLAN is not None and now - _LEXICAL_PLAN[0] < 30:
+        return _LEXICAL_PLAN[1]
+    fields: dict = {}
+    try:
+        indexes = list(collection.list_search_indexes())
+        match = next((index for index in indexes if index.get("name") == LUCENE_SEARCH_INDEX), None)
+        definition = (match or {}).get("latestDefinition") or (match or {}).get("definition") or {}
+        fields = (definition.get("mappings") or {}).get("fields") or {}
+    except Exception as exc:
+        print(f"[materials/search] could not read {LUCENE_SEARCH_INDEX}: {exc}", flush=True)
+    org_filter = "equals" if "token" in _field_types(_nested_field(fields, "orgId")) else "text"
+    paths: list[tuple[str, bool]] = []
+    if "autocomplete" in _field_types(_nested_field(fields, FIELD)):
+        paths.append((FIELD, True))
+    if "autocomplete" in _field_types(_nested_field(fields, MATERIAL_FIELD)):
+        paths.append((MATERIAL_FIELD, False))
+    if not paths:
+        paths.append((FIELD, True))
+    plan = (org_filter, tuple(paths))
+    _LEXICAL_PLAN = (now, plan)
+    return plan
+
+
+def _material_spec(lexical_paths: tuple[tuple[str, bool], ...]) -> EntitySpec:
+    return EntitySpec(
+        id="material",
+        label="Material",
+        collection=os.environ["COLLECTION"],
+        lucene_index=LUCENE_SEARCH_INDEX,
+        vector_index=VECTOR_SEARCH_INDEX,
+        requires_org_opu_id=False,
+        vector_paths=(FIELD,),
+        lexical_paths=lexical_paths,
+        label_path=FIELD,
+        detail_paths=(
+            ("Material", MATERIAL_FIELD),
+            ("HSN", "materialData.materialDetails.hsn"),
+        ),
+        projection={
+            MATERIAL_FIELD: 1,
+            "orgId": 1,
+            FIELD: 1,
+            "materialData.materialDetails.hsn": 1,
+        },
+    )
+
+
 @router.post("/materials/search")
 def search_materials(request: SearchRequest):
     org_id, search_text = request.org_id, request.search_text
-    # 1. Atlas embeds the query (autoEmbed) and returns this org's most similar descriptions, best first
-    hits = list(collection.aggregate([
+    # 1. Same hybrid retrieval as hybrid-backend /match for materials:
+    #    Lucene autocomplete on the mapped description (and material code, when the
+    #    index has it), Voyage vector search on the description, then reciprocal rank
+    #    fusion. Gemini judges that shortlist.
+    vector_query = normalize_query(search_text, "material") or search_text
+    org_filter, lexical_paths = _lexical_plan()
+    candidates, _, _, errors, timing = retrieve(
+        collection,
+        _material_spec(lexical_paths),
+        search_text,
+        vector_query,
+        org_id,
+        "",
+        LEXICAL_LIMIT,
+        VECTOR_LIMIT,
+        VECTOR_NUM_CANDIDATES,
+        HYBRID_RESULT_LIMIT,
+        HYBRID_RESULT_LIMIT,
+        org_filter,
+    )
+    print(
+        f"[materials/search] vector_query={vector_query!r} candidates={len(candidates)} "
+        f"timing_ms={timing} errors={errors}",
+        flush=True,
+    )
+    lexical_failed = any(error["source"] == "lexical" for error in errors)
+    vector_failed = any(error["source"] != "lexical" for error in errors)
+    if not candidates and lexical_failed and vector_failed:
+        detail = "; ".join(f"{error['source']}: {error['message']}" for error in errors)
+        raise HTTPException(status_code=502, detail=detail)
+    hits = [
         {
-            "$vectorSearch": {
-                "index": VECTOR_SEARCH_INDEX,
-                "path": FIELD,
-                "query": {"text": search_text},
-                "numCandidates": 1000,
-                "limit": 50,
-                "filter": {"orgId": org_id, "markAsDelete": False},
-            }
-        },
-        # _id is an ObjectId (not JSON serializable) -> return only material and description
-        {"$project": {"_id": 0, "material": f"${MATERIAL_FIELD}", "discription": f"${FIELD}"}},
-    ]))
+            "material": _field_text(item["doc"], MATERIAL_FIELD),
+            "discription": _field_text(item["doc"], FIELD),
+        }
+        for item in candidates
+    ]
     # 2. Gemini: duplicate true/false + matched (true) or possible (false) descriptions
     response = check_duplicates(search_text, hits) if hits else {"isDuplicate": False, "results": []}
     token_count = response.pop("token_count", None)  # not there when no hits (Gemini not called)
@@ -248,10 +379,10 @@ SEARCH_PAGE = """<!doctype html>
 <main>
   <aside class="card panel">
     <h2>Check a material</h2>
-    <p class="hint">Type the description as you would enter it in the material master.</p>
+    <p class="hint">Type a material description.</p>
     <form id="form">
       <label for="org">Org ID</label>
-      <input id="org" placeholder="e.g. e4554eb7-9d14-…" autocomplete="off" spellcheck="false">
+      <input id="org" placeholder="e4554eb7-9d14-4aef-be89-f67036dad827" autocomplete="off" spellcheck="false">
       <label for="q">Material description</label>
       <input id="q" placeholder="e.g. LG Split AC 1.5 Ton" autocomplete="off">
       <button id="btn" type="submit"><span class="spinner" aria-hidden="true"></span><span id="btn-text">Check for duplicates</span></button>
@@ -278,8 +409,11 @@ const ICONS = {
 const icon = (name, size = 20) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none"
   stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>`;
 
-try { org.value = new URLSearchParams(location.search).get("org_id") || localStorage.getItem("orgId") || ""; } catch (e) {}
-org.addEventListener("change", () => { try { localStorage.setItem("orgId", org.value.trim()); } catch (e) {} });
+// Org ID stays placeholder text. A ?org_id= link can still fill the box.
+try {
+  const fromLink = new URLSearchParams(location.search).get("org_id");
+  if (fromLink) org.value = fromLink;
+} catch (e) {}
 
 function highlight(text, query) {
   const frag = document.createDocumentFragment();
@@ -337,7 +471,7 @@ function setLoading(on) {
 // one search per button click / Enter
 document.getElementById("form").addEventListener("submit", async e => {
   e.preventDefault();
-  const text = q.value.trim(), orgId = org.value.trim();
+  const text = q.value.trim(), orgId = org.value.trim() || org.placeholder.trim();
   statusEl.textContent = "";
   if (!orgId) { statusEl.textContent = "Enter an Org ID first."; org.focus(); return; }
   if (text.length < 2) { statusEl.textContent = "Type at least 2 characters."; q.focus(); return; }

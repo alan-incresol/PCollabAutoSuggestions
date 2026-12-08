@@ -94,7 +94,7 @@ class MatchResponse(BaseModel):
 
 
 def _public_candidate(item: dict[str, Any]) -> CandidateOut:
-    payload = {key: value for key, value in item.items() if key != "jevText"}
+    payload = {key: value for key, value in item.items() if key not in {"jevText", "doc"}}
     return CandidateOut(**payload)
 
 

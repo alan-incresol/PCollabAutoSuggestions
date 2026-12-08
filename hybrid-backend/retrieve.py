@@ -80,10 +80,17 @@ def lexical_pipeline(
     org_id: str,
     org_opu_id: str,
     limit: int,
+    org_filter: str = "text",
 ) -> list[dict[str, Any]]:
+    # "text" matches a string orgId (keyword analyzer). "equals" matches a token orgId.
+    org_clause = (
+        {"equals": {"path": "orgId", "value": org_id}}
+        if org_filter == "equals"
+        else {"text": {"query": org_id, "path": "orgId"}}
+    )
     filters: list[dict[str, Any]] = [
         {"equals": {"path": "markAsDelete", "value": False}},
-        {"text": {"query": org_id, "path": "orgId"}},
+        org_clause,
     ]
     if spec.requires_org_opu_id:
         filters.append({"text": {"query": org_opu_id, "path": "orgOpuId"}})
@@ -253,6 +260,7 @@ def fuse(
                 "specTokens": present,
                 "missingQuerySpecs": missing,
                 "jevText": _jev_text(label, detail, present),
+                "doc": hit.doc,
             }
         )
     fused.sort(key=lambda item: (-item["fusedScore"], item["label"].lower()))
@@ -278,6 +286,7 @@ def retrieve(
     num_candidates: int,
     result_limit: int,
     jev_limit: int,
+    org_filter: str = "text",
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, str]], dict[str, int]]:
     errors: list[dict[str, str]] = []
     timing: dict[str, int] = {}
@@ -287,7 +296,7 @@ def retrieve(
         try:
             hits = run_lexical(
                 collection,
-                lexical_pipeline(spec, query, org_id, org_opu_id, lexical_limit),
+                lexical_pipeline(spec, query, org_id, org_opu_id, lexical_limit, org_filter),
             )
             return hits, int((time.perf_counter() - started) * 1000), None
         except Exception as exc:
